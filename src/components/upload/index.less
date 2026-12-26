@@ -2,6 +2,7 @@
     display: inline-block;
     width: 117px;
     margin: 20px 20px 20px 0;
+    font-size: 16px;
 }
 
 .uploadBtn {
@@ -49,8 +50,6 @@
     left: 0;
     right: 0;
     bottom: 0;
-    width: 100vw;
-    height: 100vh;
     z-index: 999999;
     background: rgba(0, 0, 0, 0.92);
     backdrop-filter: blur(8px);
@@ -59,7 +58,8 @@
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    padding: max(16px, env(safe-area-inset-top)) 20px 48px;
+    padding: max(16px, env(safe-area-inset-top)) 20px
+        max(48px, env(safe-area-inset-bottom));
     box-sizing: border-box;
 
     .wx-guide-arrow-box {

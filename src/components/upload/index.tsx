@@ -173,6 +173,58 @@ export default () => {
         }
     }, [isUploading])
 
+    useEffect(() => {
+        if (!isUploading || typeof navigator === 'undefined') {
+            return
+        }
+
+        const wakeLockApi = (navigator as Navigator & {
+            wakeLock?: {
+                request: (type: 'screen') => Promise<{ release: () => Promise<void> }>
+            }
+        }).wakeLock
+
+        if (!wakeLockApi) {
+            return
+        }
+
+        let sentinel: { release: () => Promise<void> } | null = null
+        let active = true
+
+        const requestWakeLock = async () => {
+            try {
+                const lock = await wakeLockApi.request('screen')
+                if (active) {
+                    sentinel = lock
+                } else {
+                    await lock.release()
+                }
+            } catch (err) {
+                // 部分浏览器/低电量模式不支持 Wake Lock，忽略即可
+            }
+        }
+
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === 'visible') {
+                requestWakeLock()
+            }
+        }
+
+        requestWakeLock()
+        document.addEventListener('visibilitychange', handleVisibilityChange)
+
+        return () => {
+            active = false
+            document.removeEventListener(
+                'visibilitychange',
+                handleVisibilityChange,
+            )
+            if (sentinel) {
+                sentinel.release().catch(() => {})
+            }
+        }
+    }, [isUploading])
+
     const beforeUpload = (file: File) => {
         if (!isVideoFile(file) && !isImageFile(file)) {
             api['error']({
