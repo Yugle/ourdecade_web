@@ -78,6 +78,7 @@ export default () => {
     )
     const [bandWidth, setBandWidth] = useState(0)
     const [isWeChat, setIsWeChat] = useState(false)
+    const [showWxOverlay, setShowWxOverlay] = useState(false)
     const [copied, setCopied] = useState(false)
 
     const isUploading = uploadingStatus === UPLOAD_STATUS.UPLOADING
@@ -98,7 +99,7 @@ export default () => {
     }, [])
 
     useEffect(() => {
-        if (isWeChat) {
+        if (showWxOverlay) {
             document.body.style.overflow = 'hidden'
         } else {
             document.body.style.overflow = ''
@@ -106,7 +107,7 @@ export default () => {
         return () => {
             document.body.style.overflow = ''
         }
-    }, [isWeChat])
+    }, [showWxOverlay])
 
     const handleCopyLink = () => {
         if (typeof window === 'undefined') return
@@ -328,6 +329,11 @@ export default () => {
     const startUpload = async () => {
         if (isUploading) return
 
+        if (isWeChat) {
+            setShowWxOverlay(true)
+            return
+        }
+
         const trimmedName = name.trim()
         if (!trimmedName || !hasFileSelected) {
             api['error']({
@@ -458,9 +464,15 @@ export default () => {
         >
             {contextHolder}
 
-            {isWeChat && (
-                <div className="wx-guide-overlay">
-                    <div className="wx-guide-arrow-box">
+            {showWxOverlay && (
+                <div
+                    className="wx-guide-overlay"
+                    onClick={() => setShowWxOverlay(false)}
+                >
+                    <div
+                        className="wx-guide-arrow-box"
+                        onClick={(e) => e.stopPropagation()}
+                    >
                         <div className="wx-arrow-text">
                             点击右上角 <strong>···</strong>
                             <br />
@@ -488,7 +500,10 @@ export default () => {
                         </svg>
                     </div>
 
-                    <div className="wx-guide-content">
+                    <div
+                        className="wx-guide-content"
+                        onClick={(e) => e.stopPropagation()}
+                    >
                         <div className="wx-guide-desc">
                             微信上传会压缩视频画质
                             <br />
@@ -503,6 +518,13 @@ export default () => {
                             onClick={handleCopyLink}
                         >
                             {copied ? '已复制' : '复制链接'}
+                        </Button>
+                        <Button
+                            type="link"
+                            className="wx-close-btn"
+                            onClick={() => setShowWxOverlay(false)}
+                        >
+                            返回继续浏览
                         </Button>
                     </div>
                 </div>
@@ -534,6 +556,7 @@ export default () => {
                 accept="video/*, image/*"
                 listType={'picture'}
                 disabled={unableToEdit}
+                openFileDialogOnClick={!isWeChat}
                 beforeUpload={beforeUpload}
                 fileList={fileList}
                 onChange={({ file, fileList: nextFileList }) => {
@@ -565,6 +588,11 @@ export default () => {
                 <Button
                     icon={<VideoCameraAddOutlined />}
                     disabled={unableToEdit}
+                    onClick={() => {
+                        if (isWeChat) {
+                            setShowWxOverlay(true)
+                        }
+                    }}
                 >
                     选择文件
                 </Button>
