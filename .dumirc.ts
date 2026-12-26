@@ -9,8 +9,8 @@ export default defineConfig({
         nav: [
             // null, 若为null, 则开启navs嗅探模式
             {
-                title: '2025篇',
-                link: '/2025',
+                title: '2026篇征集中',
+                link: '/2026',
             },
             {
                 title: '往期',

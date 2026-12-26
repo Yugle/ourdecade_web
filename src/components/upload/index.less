@@ -19,13 +19,21 @@
 
 .progressAndSpeedWrapper {
     display: flex;
+    align-items: center;
+    margin-top: 12px;
+
+    .ant-progress {
+        flex: 1;
+        min-width: 0;
+    }
 
     .speed {
         font-size: 12px;
         color: rgba(0, 0, 0, 0.88);
         line-height: 24px;
-        margin-left: 20px;
+        margin-left: 16px;
         white-space: nowrap;
+        flex-shrink: 0;
     }
 }
 

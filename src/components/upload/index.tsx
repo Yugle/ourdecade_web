@@ -9,7 +9,6 @@ import {
     Button,
     Input,
     Progress,
-    Space,
     Upload,
     UploadFile,
     message,
@@ -28,9 +27,51 @@ enum UPLOAD_STATUS {
     FAILED,
 }
 
+const VIDEO_EXT_REG = /\.(mp4|mov|m4v|mkv|avi|webm|3gp|hevc|ts|mts|m2ts|wmv|flv)$/i
+const IMAGE_EXT_REG = /\.(jpe?g|png|gif|webp|heic|heif|bmp|svg|raw|dng|tiff?)$/i
+
+const isVideoFile = (file: Pick<File, 'type' | 'name'>) => {
+    if (file.type?.startsWith('video/')) return true
+    if (!file.type || file.type === 'application/octet-stream') {
+        return VIDEO_EXT_REG.test(file.name || '')
+    }
+    return false
+}
+
+const isImageFile = (file: Pick<File, 'type' | 'name'>) => {
+    if (file.type?.startsWith('image/')) return true
+    if (!file.type || file.type === 'application/octet-stream') {
+        return IMAGE_EXT_REG.test(file.name || '')
+    }
+    return false
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const uploadChunkWithRetry = async (
+    key: string,
+    uploadId: string,
+    partNumber: number,
+    chunk: Blob,
+    maxRetries = 3,
+) => {
+    let lastError: unknown
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
+            return await uploadFile(key, uploadId, partNumber, chunk)
+        } catch (err) {
+            lastError = err
+            if (attempt < maxRetries) {
+                await sleep(1000 * attempt)
+            }
+        }
+    }
+    throw lastError
+}
+
 export default () => {
-    const [fileList, setFileList] = useState<UploadFile<any>[]>()
-    const [name, setName] = useState<string>()
+    const [fileList, setFileList] = useState<UploadFile<any>[]>([])
+    const [name, setName] = useState<string>('')
     const [progress, setProgress] = useState(0)
     const [uploadingStatus, setUploadingStatus] = useState(
         UPLOAD_STATUS.NOT_START,
@@ -39,9 +80,9 @@ export default () => {
     const [isWeChat, setIsWeChat] = useState(false)
     const [copied, setCopied] = useState(false)
 
+    const isUploading = uploadingStatus === UPLOAD_STATUS.UPLOADING
     const unableToEdit =
-        uploadingStatus == UPLOAD_STATUS.UPLOADING ||
-        uploadingStatus == UPLOAD_STATUS.UPLOADED
+        isUploading || uploadingStatus === UPLOAD_STATUS.UPLOADED
 
     const [api, contextHolder] = notification.useNotification()
 
@@ -87,8 +128,9 @@ export default () => {
     }
 
     const fallbackCopy = (text: string) => {
+        let textArea: HTMLTextAreaElement | null = null
         try {
-            const textArea = document.createElement('textarea')
+            textArea = document.createElement('textarea')
             textArea.value = text
             textArea.style.position = 'fixed'
             textArea.style.top = '0'
@@ -97,28 +139,31 @@ export default () => {
             document.body.appendChild(textArea)
             textArea.focus()
             textArea.select()
-            document.execCommand('copy')
-            document.body.removeChild(textArea)
-            setCopied(true)
-            message.success('链接已复制，请在浏览器中打开')
-            setTimeout(() => setCopied(false), 3000)
+            const ok = document.execCommand('copy')
+            if (ok) {
+                setCopied(true)
+                message.success('链接已复制，请在浏览器中打开')
+                setTimeout(() => setCopied(false), 3000)
+            } else {
+                message.error('复制失败，请点击右上角【···】并在浏览器中打开')
+            }
         } catch (err) {
             message.error('复制失败，请点击右上角【···】并在浏览器中打开')
+        } finally {
+            if (textArea && textArea.parentNode) {
+                textArea.parentNode.removeChild(textArea)
+            }
         }
     }
 
     useEffect(() => {
-        const handleBeforeUnload = (e) => {
-            if (!unableToEdit) {
-                return null
+        const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+            if (!isUploading) {
+                return
             }
 
-            const errorMessage = '视频上传中，建议不要离开页面'
-            api['error']({
-                message: errorMessage,
-            })
-                ; (e || window.event).returnValue = errorMessage
-            return errorMessage
+            e.preventDefault()
+            e.returnValue = ''
         }
 
         window.addEventListener('beforeunload', handleBeforeUnload)
@@ -126,22 +171,10 @@ export default () => {
         return () => {
             window.removeEventListener('beforeunload', handleBeforeUnload)
         }
-    }, [])
-
-    useEffect(() => {
-        if (progress >= 100) {
-            setUploadingStatus(UPLOAD_STATUS.UPLOADED)
-            api['success']({
-                message: '上传成功',
-            })
-        }
-    }, [progress])
+    }, [isUploading])
 
     const beforeUpload = (file: File) => {
-        if (
-            !file.type.startsWith('video/') &&
-            !file.type.startsWith('image/')
-        ) {
+        if (!isVideoFile(file) && !isImageFile(file)) {
             api['error']({
                 message: '只支持上传视频或图片',
             })
@@ -149,7 +182,15 @@ export default () => {
             return Upload.LIST_IGNORE
         }
 
-        if (fileList?.some((f) => f.name === file.name)) {
+        if (file.size <= 0) {
+            api['error']({
+                message: '不能上传空文件',
+            })
+
+            return Upload.LIST_IGNORE
+        }
+
+        if (fileList.some((f) => f.name === file.name)) {
             api['error']({
                 message: '已存在同名文件',
             })
@@ -161,83 +202,145 @@ export default () => {
     }
 
     const parseThumbnail = (file: UploadFile) => {
-        const videoURL = URL.createObjectURL(file.originFileObj!!)
+        const originFile = file.originFileObj
+        if (!originFile) return
+
+        const targetUid = file.uid
+        const videoURL = URL.createObjectURL(originFile)
         const video = document.createElement('video')
+        let cleaned = false
+
+        const cleanup = () => {
+            if (cleaned) return
+            cleaned = true
+            clearTimeout(timer)
+            video.removeEventListener('loadedmetadata', handleLoadedMetadata)
+            video.removeEventListener('seeked', handleSeeked)
+            video.removeEventListener('error', cleanup)
+            video.src = ''
+            URL.revokeObjectURL(videoURL)
+        }
+
+        const handleSeeked = () => {
+            try {
+                if (video.videoWidth > 0 && video.videoHeight > 0) {
+                    const canvas = document.createElement('canvas')
+                    canvas.width = video.videoWidth
+                    canvas.height = video.videoHeight
+                    const ctx = canvas.getContext('2d')
+                    if (ctx) {
+                        ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+                        const imageSrc = canvas.toDataURL('image/jpeg', 0.8)
+                        setFileList((prev) =>
+                            prev.map((item) =>
+                                item.uid === targetUid
+                                    ? { ...item, thumbUrl: imageSrc }
+                                    : item,
+                            ),
+                        )
+                    }
+                }
+            } catch (err) {
+                // 缩略图生成失败不影响文件添加和上传
+            } finally {
+                cleanup()
+            }
+        }
+
+        const handleLoadedMetadata = () => {
+            try {
+                const seekTime =
+                    Number.isFinite(video.duration) && video.duration > 0
+                        ? Math.min(1, video.duration / 2)
+                        : 0
+                video.currentTime = seekTime
+            } catch (err) {
+                cleanup()
+            }
+        }
+
+        const timer = window.setTimeout(cleanup, 5000)
+
+        video.muted = true
+        video.playsInline = true
+        video.preload = 'metadata'
+        video.addEventListener('loadedmetadata', handleLoadedMetadata)
+        video.addEventListener('seeked', handleSeeked)
+        video.addEventListener('error', cleanup)
         video.src = videoURL
-
-        video.addEventListener('loadedmetadata', function () {
-            const canvas = document.createElement('canvas')
-            canvas.width = video.videoWidth
-            canvas.height = video.videoHeight
-
-            video.currentTime = 1 // 截取第1秒
-            video.addEventListener('seeked', function () {
-                canvas
-                    .getContext('2d')
-                    ?.drawImage(video, 0, 0, canvas.width, canvas.height)
-
-                const imageSrc = canvas.toDataURL('image/jpeg')
-                file.thumbUrl = imageSrc
-                const newFileList = [...(fileList || []), file]
-                console.log({ newFileList })
-                setFileList(newFileList)
-
-                URL.revokeObjectURL(videoURL) // 释放资源
-            })
-        })
+        video.load()
     }
 
-    const hasFileSelected = fileList && fileList.length > 0
+    const hasFileSelected = fileList.length > 0
 
     const startUpload = async () => {
-        if (!name || !hasFileSelected) {
+        if (isUploading) return
+
+        const trimmedName = name.trim()
+        if (!trimmedName || !hasFileSelected) {
             api['error']({
                 message:
-                    (name ? name + ', 请' : '请先输入姓名并') +
-                    '至少选择一个要上传的视频',
+                    (trimmedName ? trimmedName + ', 请' : '请先输入姓名并') +
+                    '至少选择一个要上传的文件',
             })
 
             return
         }
 
+        const validFiles = fileList.filter((f) => !!f.originFileObj)
+        const totalSize = validFiles.reduce(
+            (sum, f) => sum + (f.originFileObj?.size || f.size || 0),
+            0,
+        )
+
+        if (validFiles.length === 0 || totalSize <= 0) {
+            api['error']({
+                message: '所选文件无效或为空，请重新选择',
+            })
+            return
+        }
+
         setUploadingStatus(UPLOAD_STATUS.UPLOADING)
-
-        let totalSize = 0
-        fileList.forEach((f) => (totalSize += f.size || 0))
-
-        const chunkSize = 1024 * 1024 * 10 // 10m
-        // const chunkSize = 1024 * 1024 // 1m
+        setProgress(0)
+        setBandWidth(0)
 
         let uploadedChunkSize = 0
+        const safeName = trimmedName.replace(/[\\/]/g, '_')
 
         try {
-            setBandWidth(0.1)
+            for (const f of validFiles) {
+                const fileToUpload = f.originFileObj as File
+                const safeFileName = fileToUpload.name.replace(/[\\/]/g, '_')
+                const key = `${safeName}_${dayjs().unix()}_${safeFileName}`
 
-            fileList.forEach(async (f) => {
-                const fileToUpload = (f as UploadFile).originFileObj!!
-                const key =
-                    name + '_' + dayjs().unix() + '_' + fileToUpload.name
-                console.log({ key })
+                // COS 分片上限 10000 片：常规文件 2MB/片以保证进度平滑，超大文件自动放大分片
+                const chunkSize = Math.max(
+                    1024 * 1024 * 2,
+                    Math.ceil(fileToUpload.size / 9000),
+                )
                 const totalChunks = Math.ceil(fileToUpload.size / chunkSize)
-                let currentChunk = 0
-
-                const resOfUploadInit = await initUpload(key)
-                const { UploadId: uploadId } = resOfUploadInit
 
                 console.log(
                     `File name: ${key}, size: ${fileToUpload.size}, total chunks: ${totalChunks}`,
                 )
 
+                const resOfUploadInit = await initUpload(key)
+                const { UploadId: uploadId } = resOfUploadInit
+
                 const uploadedChunkList: Part[] = []
-                while (currentChunk < totalChunks) {
-                    const startTime = new Date().getTime()
+                for (
+                    let currentChunk = 0;
+                    currentChunk < totalChunks;
+                    currentChunk++
+                ) {
+                    const startTime = performance.now()
 
                     const partNumber = currentChunk + 1
                     const start = currentChunk * chunkSize
                     const end = Math.min(start + chunkSize, fileToUpload.size)
                     const chunk = fileToUpload.slice(start, end)
 
-                    const uploadRes = await uploadFile(
+                    const uploadRes = await uploadChunkWithRetry(
                         key,
                         uploadId,
                         partNumber,
@@ -249,18 +352,31 @@ export default () => {
                     })
 
                     uploadedChunkSize += chunk.size
-                    setProgress(
+                    const percent = Math.min(
+                        99,
                         Math.floor((uploadedChunkSize / totalSize) * 100),
                     )
+                    setProgress(percent)
 
-                    const endTime = new Date().getTime()
-                    setBandWidth(chunk.size / (endTime - startTime) / 1000)
-
-                    currentChunk++
+                    const elapsedSeconds = (performance.now() - startTime) / 1000
+                    if (elapsedSeconds > 0) {
+                        setBandWidth(
+                            chunk.size / (1024 * 1024) / elapsedSeconds,
+                        )
+                    }
                 }
+
+                uploadedChunkList.sort((a, b) => a.PartNumber - b.PartNumber)
                 await completeUpload(key, uploadId, uploadedChunkList)
+            }
+
+            setProgress(100)
+            setUploadingStatus(UPLOAD_STATUS.UPLOADED)
+            api['success']({
+                message: '上传成功',
             })
         } catch (e) {
+            console.error('Upload failed:', e)
             setUploadingStatus(UPLOAD_STATUS.FAILED)
             api['error']({
                 message: '上传失败',
@@ -285,7 +401,9 @@ export default () => {
     }
 
     return (
-        <div className="upload-wrapper">
+        <div
+            className={`upload-wrapper${unableToEdit ? ' unableToEdit' : ''}`}
+        >
             {contextHolder}
 
             {isWeChat && (
@@ -344,6 +462,7 @@ export default () => {
                     className="nameInput"
                     value={name}
                     onChange={(e) => setName(e.target.value)}
+                    disabled={unableToEdit}
                     maxLength={5}
                 />
             </span>
@@ -351,11 +470,7 @@ export default () => {
                 className={'uploadBtn'}
                 type="primary"
                 icon={
-                    uploadingStatus == UPLOAD_STATUS.UPLOADING ? (
-                        <LoadingOutlined />
-                    ) : (
-                        <CloudUploadOutlined />
-                    )
+                    isUploading ? <LoadingOutlined /> : <CloudUploadOutlined />
                 }
                 onClick={startUpload}
                 disabled={unableToEdit}
@@ -366,9 +481,10 @@ export default () => {
                 // multiple // 需要改下面生成缩略图的逻辑
                 accept="video/*, image/*"
                 listType={'picture'}
+                disabled={unableToEdit}
                 beforeUpload={beforeUpload}
                 fileList={fileList}
-                onChange={({ file, fileList, event }) => {
+                onChange={({ file, fileList: nextFileList }) => {
                     if (unableToEdit) {
                         api['error']({
                             message: '视频上传中或已上传，无法删除',
@@ -377,13 +493,20 @@ export default () => {
                     }
 
                     setUploadingStatus(UPLOAD_STATUS.NOT_START)
-                    if (
-                        file.type?.startsWith('video/') &&
-                        fileList.some((f) => f.uid == file.uid)
-                    ) {
-                        parseThumbnail(fileList[fileList.length - 1])
-                    } else {
-                        setFileList(fileList)
+                    setProgress(0)
+                    setBandWidth(0)
+                    setFileList(nextFileList)
+
+                    if (file.status !== 'removed') {
+                        const targetFile = nextFileList.find(
+                            (f) => f.uid === file.uid,
+                        )
+                        if (
+                            targetFile?.originFileObj &&
+                            isVideoFile(targetFile.originFileObj)
+                        ) {
+                            parseThumbnail(targetFile)
+                        }
                     }
                 }}
             >
@@ -394,11 +517,11 @@ export default () => {
                     选择文件
                 </Button>
             </Upload>
-            {uploadingStatus != UPLOAD_STATUS.NOT_START && (
+            {uploadingStatus !== UPLOAD_STATUS.NOT_START && (
                 <div className="progressAndSpeedWrapper">
                     <Progress percent={progress} />
                     <span className="speed">
-                        上传速度：{bandWidth.toFixed(2)}Mb/s
+                        上传速度：{bandWidth.toFixed(2)} MB/s
                     </span>
                 </div>
             )}
